@@ -8,7 +8,8 @@ public sealed record IncidenciaDto(
     string Priority,
     string Cause,
     List<string> Steps,
-    string UpdatedAt
+    string UpdatedAt,
+    string? Notes = null
 );
 
 public sealed record IncidenciaRequest(
@@ -18,7 +19,8 @@ public sealed record IncidenciaRequest(
     string Category,
     string Priority,
     string Cause,
-    List<string>? Steps
+    List<string>? Steps,
+    string? Notes = null
 );
 
 public sealed record ConsultaRequest(

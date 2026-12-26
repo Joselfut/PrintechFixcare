@@ -114,7 +114,7 @@ app.MapGet("/api/incidencias", async (string? q, string? categoria) =>
     await conn.OpenAsync();
 
     const string sql = """
-        SELECT Id, Modelo, CodigoError, Categoria, Prioridad, Causa, ActualizadoEn
+        SELECT Id, Modelo, CodigoError, Categoria, Prioridad, Causa, Notas, ActualizadoEn
         FROM dbo.Incidencias
         WHERE (@Categoria IS NULL OR Categoria = @Categoria)
           AND (
@@ -131,7 +131,7 @@ app.MapGet("/api/incidencias", async (string? q, string? categoria) =>
     var trimmedQuery = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
     var trimmedCategory = string.IsNullOrWhiteSpace(categoria) ? null : categoria.Trim();
 
-    var rows = new List<(string Id, string Model, string Code, string Category, string Priority, string Cause, DateTime UpdatedAt)>();
+    var rows = new List<(string Id, string Model, string Code, string Category, string Priority, string Cause, string? Notes, DateTime UpdatedAt)>();
     await using (var cmd = new SqlCommand(sql, conn))
     {
         cmd.Parameters.AddWithValue("@Categoria", (object?)trimmedCategory ?? DBNull.Value);
@@ -148,7 +148,8 @@ app.MapGet("/api/incidencias", async (string? q, string? categoria) =>
                 reader.GetString(3),
                 reader.GetString(4),
                 reader.GetString(5),
-                reader.GetDateTime(6)
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetDateTime(7)
             ));
         }
     }
@@ -165,7 +166,8 @@ app.MapGet("/api/incidencias", async (string? q, string? categoria) =>
             row.Priority,
             row.Cause,
             steps,
-            row.UpdatedAt.ToUniversalTime().ToString("O")
+            row.UpdatedAt.ToUniversalTime().ToString("O"),
+            row.Notes
         ));
     }
 
@@ -178,12 +180,12 @@ app.MapGet("/api/incidencias/{id}", async (string id) =>
     await conn.OpenAsync();
 
     const string sql = """
-        SELECT Id, Modelo, CodigoError, Categoria, Prioridad, Causa, ActualizadoEn
+        SELECT Id, Modelo, CodigoError, Categoria, Prioridad, Causa, Notas, ActualizadoEn
         FROM dbo.Incidencias
         WHERE Id = @Id;
         """;
 
-    (string Id, string Model, string Code, string Category, string Priority, string Cause, DateTime UpdatedAt)? row = null;
+    (string Id, string Model, string Code, string Category, string Priority, string Cause, string? Notes, DateTime UpdatedAt)? row = null;
     await using (var cmd = new SqlCommand(sql, conn))
     {
         cmd.Parameters.AddWithValue("@Id", id);
@@ -197,7 +199,8 @@ app.MapGet("/api/incidencias/{id}", async (string id) =>
                 reader.GetString(3),
                 reader.GetString(4),
                 reader.GetString(5),
-                reader.GetDateTime(6)
+                reader.IsDBNull(6) ? null : reader.GetString(6),
+                reader.GetDateTime(7)
             );
         }
     }
@@ -216,7 +219,8 @@ app.MapGet("/api/incidencias/{id}", async (string id) =>
         row.Value.Priority,
         row.Value.Cause,
         steps,
-        row.Value.UpdatedAt.ToUniversalTime().ToString("O")
+        row.Value.UpdatedAt.ToUniversalTime().ToString("O"),
+        row.Value.Notes
     );
 
     return Results.Ok(dto);
@@ -237,8 +241,8 @@ app.MapPost("/api/incidencias", async (IncidenciaRequest request) =>
     try
     {
         const string insertSql = """
-            INSERT INTO dbo.Incidencias (Id, CodigoError, Modelo, Categoria, Prioridad, Causa, CreadoEn, ActualizadoEn)
-            VALUES (@Id, @CodigoError, @Modelo, @Categoria, @Prioridad, @Causa, @Now, @Now);
+            INSERT INTO dbo.Incidencias (Id, CodigoError, Modelo, Categoria, Prioridad, Causa, Notas, CreadoEn, ActualizadoEn)
+            VALUES (@Id, @CodigoError, @Modelo, @Categoria, @Prioridad, @Causa, @Notas, @Now, @Now);
             """;
 
         await using (var cmd = new SqlCommand(insertSql, conn, tx))
@@ -249,6 +253,7 @@ app.MapPost("/api/incidencias", async (IncidenciaRequest request) =>
             cmd.Parameters.AddWithValue("@Categoria", request.Category.Trim());
             cmd.Parameters.AddWithValue("@Prioridad", request.Priority.Trim());
             cmd.Parameters.AddWithValue("@Causa", request.Cause.Trim());
+            cmd.Parameters.AddWithValue("@Notas", string.IsNullOrWhiteSpace(request.Notes) ? DBNull.Value : request.Notes.Trim());
             cmd.Parameters.AddWithValue("@Now", now);
             await cmd.ExecuteNonQueryAsync();
         }
@@ -260,6 +265,7 @@ app.MapPost("/api/incidencias", async (IncidenciaRequest request) =>
             .Select(s => s.Trim())
             .Where(s => !string.IsNullOrEmpty(s))
             .ToList() ?? new List<string>();
+        var savedNotes = string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim();
 
         var dto = new IncidenciaDto(
             id,
@@ -269,7 +275,8 @@ app.MapPost("/api/incidencias", async (IncidenciaRequest request) =>
             request.Priority.Trim(),
             request.Cause.Trim(),
             savedSteps,
-            now.ToString("O")
+            now.ToString("O"),
+            savedNotes
         );
 
         return Results.Created($"/api/incidencias/{id}", dto);
@@ -298,6 +305,7 @@ app.MapPut("/api/incidencias/{id}", async (string id, IncidenciaRequest request)
                 Categoria = @Categoria,
                 Prioridad = @Prioridad,
                 Causa = @Causa,
+                Notas = @Notas,
                 ActualizadoEn = @Now
             WHERE Id = @Id;
             """;
@@ -311,6 +319,7 @@ app.MapPut("/api/incidencias/{id}", async (string id, IncidenciaRequest request)
             cmd.Parameters.AddWithValue("@Categoria", request.Category.Trim());
             cmd.Parameters.AddWithValue("@Prioridad", request.Priority.Trim());
             cmd.Parameters.AddWithValue("@Causa", request.Cause.Trim());
+            cmd.Parameters.AddWithValue("@Notas", string.IsNullOrWhiteSpace(request.Notes) ? DBNull.Value : request.Notes.Trim());
             cmd.Parameters.AddWithValue("@Now", now);
             affected = await cmd.ExecuteNonQueryAsync();
         }
@@ -328,6 +337,7 @@ app.MapPut("/api/incidencias/{id}", async (string id, IncidenciaRequest request)
             .Select(s => s.Trim())
             .Where(s => !string.IsNullOrEmpty(s))
             .ToList() ?? new List<string>();
+        var savedNotes = string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim();
 
         var dto = new IncidenciaDto(
             id,
@@ -337,7 +347,8 @@ app.MapPut("/api/incidencias/{id}", async (string id, IncidenciaRequest request)
             request.Priority.Trim(),
             request.Cause.Trim(),
             savedSteps,
-            now.ToString("O")
+            now.ToString("O"),
+            savedNotes
         );
 
         return Results.Ok(dto);
