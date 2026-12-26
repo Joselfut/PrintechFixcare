@@ -19,6 +19,7 @@ const els = {
   categoryFilters: document.getElementById("categoryFilters"),
   incidentsGrid: document.getElementById("incidentsGrid"),
   resultsCount: document.getElementById("resultsCount"),
+  apiStatusBadge: document.getElementById("apiStatusBadge"),
   openCreateBtn: document.getElementById("openCreateBtn"),
   modeFixBtn: document.getElementById("modeFixBtn"),
   modeCareBtn: document.getElementById("modeCareBtn"),
@@ -41,6 +42,24 @@ const els = {
   importJsonInput: document.getElementById("importJsonInput"),
   resetSeedBtn: document.getElementById("resetSeedBtn")
 };
+
+function updateApiStatus(isOnline) {
+if (!els.apiStatusBadge) return;
+els.apiStatusBadge.textContent = isOnline ? "API · SQL Server" : "Modo local";
+}
+
+async function checkApiHealth() {
+if (!window.PrintechApi) {
+updateApiStatus(false);
+return;
+}
+try {
+const response = await fetch(`${window.PrintechApi.getBaseUrl()}/health`);
+updateApiStatus(response.ok);
+} catch {
+updateApiStatus(false);
+}
+}
 
 function loadIncidents() {
   const raw = localStorage.getItem(STORAGE_KEY);
@@ -242,6 +261,7 @@ function openEditModal(id) {
 function openDetailModal(id) {
   const item = incidents.find((inc) => inc.id === id);
   if (!item) return;
+  window.PrintechApi?.logQuery({ incidenciaId: item.id, terminoBusqueda: searchQuery.trim() || null });
 
   const isCare = viewMode === "care";
   const stepsToShow = isCare ? getCareSteps(item) : (item.steps || []);
@@ -302,18 +322,23 @@ function openDetailModal(id) {
   });
 }
 
-function deleteIncident(id) {
+async function deleteIncident(id) {
   const item = incidents.find((inc) => inc.id === id);
   if (!item) return;
   const confirmed = confirm(`¿Eliminar "${item.code}" (${item.model})?`);
   if (!confirmed) return;
+
+if (window.PrintechApi) {
+const synced = await window.PrintechApi.deleteIncident(id);
+updateApiStatus(synced);
+}
 
   incidents = incidents.filter((inc) => inc.id !== id);
   saveIncidents();
   renderIncidents();
 }
 
-function handleFormSubmit(event) {
+async function handleFormSubmit(event) {
   event.preventDefault();
 
   const steps = els.stepsInput.value
@@ -335,14 +360,17 @@ function handleFormSubmit(event) {
 
   const existingIndex = incidents.findIndex((inc) => inc.id === payload.id);
   if (existingIndex >= 0) {
-    incidents[existingIndex] = payload;
+const saved = window.PrintechApi ? await window.PrintechApi.updateIncident(payload.id, payload) : payload;
+    incidents[existingIndex] = saved;
   } else {
-    incidents.unshift(payload);
+const saved = window.PrintechApi ? await window.PrintechApi.saveIncident(payload) : payload;
+    incidents.unshift(saved);
   }
 
   saveIncidents();
   renderIncidents();
   els.formModal.close();
+checkApiHealth();
 }
 
 function exportJson() {
@@ -451,6 +479,20 @@ els.importJsonInput.addEventListener("change", importJson);
 els.resetSeedBtn.addEventListener("click", resetSeedData);
 
 // Inicialización
-loadIncidents();
+async function initializeApp() {
 renderCategories();
+if (window.PrintechApi) {
+const apiIncidents = await window.PrintechApi.loadIncidents();
+if (Array.isArray(apiIncidents) && apiIncidents.length > 0) {
+incidents = apiIncidents;
+} else {
+loadIncidents();
+}
+} else {
+loadIncidents();
+}
 renderIncidents();
+checkApiHealth();
+}
+
+initializeApp();
