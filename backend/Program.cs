@@ -1,0 +1,385 @@
+using Microsoft.Data.SqlClient;
+using PrintechFixcare.Api.Models;
+
+var builder = WebApplication.CreateBuilder(args);
+
+var allowedLocalPorts = new HashSet<int> { 5500, 3000, 5173, 5000 };
+var allowedLocalHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "localhost", "127.0.0.1" };
+
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("LocalDev", policy =>
+    {
+        policy.SetIsOriginAllowed(origin =>
+                Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+                && uri.Scheme == Uri.UriSchemeHttp
+                && allowedLocalHosts.Contains(uri.Host)
+                && allowedLocalPorts.Contains(uri.Port))
+            .AllowAnyHeader()
+            .AllowAnyMethod();
+    });
+});
+
+var app = builder.Build();
+app.UseCors("LocalDev");
+
+var connectionString = builder.Configuration.GetConnectionString("PrintechFixcare");
+
+string RequireConnectionString()
+{
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException("Missing ConnectionStrings:PrintechFixcare configuration.");
+    }
+    return connectionString;
+}
+
+static async Task<List<string>> LoadStepsAsync(SqlConnection conn, SqlTransaction? tx, string incidenciaId)
+{
+    var steps = new List<string>();
+    const string sql = """
+        SELECT Descripcion
+        FROM dbo.PasosSolucion
+        WHERE IncidenciaId = @IncidenciaId
+        ORDER BY Orden ASC;
+        """;
+
+    await using var cmd = new SqlCommand(sql, conn, tx);
+    cmd.Parameters.AddWithValue("@IncidenciaId", incidenciaId);
+
+    await using var reader = await cmd.ExecuteReaderAsync();
+    while (await reader.ReadAsync())
+    {
+        steps.Add(reader.GetString(0));
+    }
+
+    return steps;
+}
+
+static async Task ReplaceStepsAsync(SqlConnection conn, SqlTransaction tx, string incidenciaId, IEnumerable<string>? steps)
+{
+    const string deleteSql = "DELETE FROM dbo.PasosSolucion WHERE IncidenciaId = @IncidenciaId;";
+    await using (var delCmd = new SqlCommand(deleteSql, conn, tx))
+    {
+        delCmd.Parameters.AddWithValue("@IncidenciaId", incidenciaId);
+        await delCmd.ExecuteNonQueryAsync();
+    }
+
+    if (steps is null)
+    {
+        return;
+    }
+
+    const string insertSql = """
+        INSERT INTO dbo.PasosSolucion (IncidenciaId, Orden, Descripcion)
+        VALUES (@IncidenciaId, @Orden, @Descripcion);
+        """;
+
+    var order = 1;
+    foreach (var rawStep in steps)
+    {
+        var step = rawStep?.Trim();
+        if (string.IsNullOrEmpty(step))
+        {
+            continue;
+        }
+
+        await using var insCmd = new SqlCommand(insertSql, conn, tx);
+        insCmd.Parameters.AddWithValue("@IncidenciaId", incidenciaId);
+        insCmd.Parameters.AddWithValue("@Orden", order++);
+        insCmd.Parameters.AddWithValue("@Descripcion", step);
+        await insCmd.ExecuteNonQueryAsync();
+    }
+}
+
+app.MapGet("/api/health", async () =>
+{
+    try
+    {
+        await using var conn = new SqlConnection(RequireConnectionString());
+        await conn.OpenAsync();
+        await using var cmd = new SqlCommand("SELECT 1;", conn);
+        await cmd.ExecuteScalarAsync();
+        return Results.Ok(new { status = "healthy", database = "DB_PrintechFixcare" });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { status = "unhealthy", error = ex.Message }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+});
+
+app.MapGet("/api/incidencias", async (string? q, string? categoria) =>
+{
+    await using var conn = new SqlConnection(RequireConnectionString());
+    await conn.OpenAsync();
+
+    const string sql = """
+        SELECT Id, Modelo, CodigoError, Categoria, Prioridad, Causa, ActualizadoEn
+        FROM dbo.Incidencias
+        WHERE (@Categoria IS NULL OR Categoria = @Categoria)
+          AND (
+              @Query IS NULL
+              OR Id LIKE @LikeQuery
+              OR Modelo LIKE @LikeQuery
+              OR CodigoError LIKE @LikeQuery
+              OR Categoria LIKE @LikeQuery
+              OR Causa LIKE @LikeQuery
+          )
+        ORDER BY ActualizadoEn DESC, Id ASC;
+        """;
+
+    var trimmedQuery = string.IsNullOrWhiteSpace(q) ? null : q.Trim();
+    var trimmedCategory = string.IsNullOrWhiteSpace(categoria) ? null : categoria.Trim();
+
+    var rows = new List<(string Id, string Model, string Code, string Category, string Priority, string Cause, DateTime UpdatedAt)>();
+    await using (var cmd = new SqlCommand(sql, conn))
+    {
+        cmd.Parameters.AddWithValue("@Categoria", (object?)trimmedCategory ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@Query", (object?)trimmedQuery ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("@LikeQuery", trimmedQuery is null ? DBNull.Value : $"%{trimmedQuery}%");
+
+        await using var reader = await cmd.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+        {
+            rows.Add((
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetDateTime(6)
+            ));
+        }
+    }
+
+    var results = new List<IncidenciaDto>(rows.Count);
+    foreach (var row in rows)
+    {
+        var steps = await LoadStepsAsync(conn, null, row.Id);
+        results.Add(new IncidenciaDto(
+            row.Id,
+            row.Model,
+            row.Code,
+            row.Category,
+            row.Priority,
+            row.Cause,
+            steps,
+            row.UpdatedAt.ToUniversalTime().ToString("O")
+        ));
+    }
+
+    return Results.Ok(results);
+});
+
+app.MapGet("/api/incidencias/{id}", async (string id) =>
+{
+    await using var conn = new SqlConnection(RequireConnectionString());
+    await conn.OpenAsync();
+
+    const string sql = """
+        SELECT Id, Modelo, CodigoError, Categoria, Prioridad, Causa, ActualizadoEn
+        FROM dbo.Incidencias
+        WHERE Id = @Id;
+        """;
+
+    (string Id, string Model, string Code, string Category, string Priority, string Cause, DateTime UpdatedAt)? row = null;
+    await using (var cmd = new SqlCommand(sql, conn))
+    {
+        cmd.Parameters.AddWithValue("@Id", id);
+        await using var reader = await cmd.ExecuteReaderAsync();
+        if (await reader.ReadAsync())
+        {
+            row = (
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetString(4),
+                reader.GetString(5),
+                reader.GetDateTime(6)
+            );
+        }
+    }
+
+    if (row is null)
+    {
+        return Results.NotFound(new { message = $"Incidencia '{id}' not found." });
+    }
+
+    var steps = await LoadStepsAsync(conn, null, row.Value.Id);
+    var dto = new IncidenciaDto(
+        row.Value.Id,
+        row.Value.Model,
+        row.Value.Code,
+        row.Value.Category,
+        row.Value.Priority,
+        row.Value.Cause,
+        steps,
+        row.Value.UpdatedAt.ToUniversalTime().ToString("O")
+    );
+
+    return Results.Ok(dto);
+});
+
+app.MapPost("/api/incidencias", async (IncidenciaRequest request) =>
+{
+    var id = string.IsNullOrWhiteSpace(request.Id)
+        ? $"INC-{Guid.NewGuid():N}"[..16].ToUpperInvariant()
+        : request.Id.Trim();
+
+    var now = DateTime.UtcNow;
+
+    await using var conn = new SqlConnection(RequireConnectionString());
+    await conn.OpenAsync();
+    await using var tx = (SqlTransaction)await conn.BeginTransactionAsync();
+
+    try
+    {
+        const string insertSql = """
+            INSERT INTO dbo.Incidencias (Id, CodigoError, Modelo, Categoria, Prioridad, Causa, CreadoEn, ActualizadoEn)
+            VALUES (@Id, @CodigoError, @Modelo, @Categoria, @Prioridad, @Causa, @Now, @Now);
+            """;
+
+        await using (var cmd = new SqlCommand(insertSql, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@Id", id);
+            cmd.Parameters.AddWithValue("@CodigoError", request.Code.Trim());
+            cmd.Parameters.AddWithValue("@Modelo", request.Model.Trim());
+            cmd.Parameters.AddWithValue("@Categoria", request.Category.Trim());
+            cmd.Parameters.AddWithValue("@Prioridad", request.Priority.Trim());
+            cmd.Parameters.AddWithValue("@Causa", request.Cause.Trim());
+            cmd.Parameters.AddWithValue("@Now", now);
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        await ReplaceStepsAsync(conn, tx, id, request.Steps);
+        await tx.CommitAsync();
+
+        var savedSteps = request.Steps?
+            .Select(s => s.Trim())
+            .Where(s => !string.IsNullOrEmpty(s))
+            .ToList() ?? new List<string>();
+
+        var dto = new IncidenciaDto(
+            id,
+            request.Model.Trim(),
+            request.Code.Trim(),
+            request.Category.Trim(),
+            request.Priority.Trim(),
+            request.Cause.Trim(),
+            savedSteps,
+            now.ToString("O")
+        );
+
+        return Results.Created($"/api/incidencias/{id}", dto);
+    }
+    catch
+    {
+        await tx.RollbackAsync();
+        throw;
+    }
+});
+
+app.MapPut("/api/incidencias/{id}", async (string id, IncidenciaRequest request) =>
+{
+    var now = DateTime.UtcNow;
+
+    await using var conn = new SqlConnection(RequireConnectionString());
+    await conn.OpenAsync();
+    await using var tx = (SqlTransaction)await conn.BeginTransactionAsync();
+
+    try
+    {
+        const string updateSql = """
+            UPDATE dbo.Incidencias
+            SET CodigoError = @CodigoError,
+                Modelo = @Modelo,
+                Categoria = @Categoria,
+                Prioridad = @Prioridad,
+                Causa = @Causa,
+                ActualizadoEn = @Now
+            WHERE Id = @Id;
+            """;
+
+        int affected;
+        await using (var cmd = new SqlCommand(updateSql, conn, tx))
+        {
+            cmd.Parameters.AddWithValue("@Id", id);
+            cmd.Parameters.AddWithValue("@CodigoError", request.Code.Trim());
+            cmd.Parameters.AddWithValue("@Modelo", request.Model.Trim());
+            cmd.Parameters.AddWithValue("@Categoria", request.Category.Trim());
+            cmd.Parameters.AddWithValue("@Prioridad", request.Priority.Trim());
+            cmd.Parameters.AddWithValue("@Causa", request.Cause.Trim());
+            cmd.Parameters.AddWithValue("@Now", now);
+            affected = await cmd.ExecuteNonQueryAsync();
+        }
+
+        if (affected == 0)
+        {
+            await tx.RollbackAsync();
+            return Results.NotFound(new { message = $"Incidencia '{id}' not found." });
+        }
+
+        await ReplaceStepsAsync(conn, tx, id, request.Steps);
+        await tx.CommitAsync();
+
+        var savedSteps = request.Steps?
+            .Select(s => s.Trim())
+            .Where(s => !string.IsNullOrEmpty(s))
+            .ToList() ?? new List<string>();
+
+        var dto = new IncidenciaDto(
+            id,
+            request.Model.Trim(),
+            request.Code.Trim(),
+            request.Category.Trim(),
+            request.Priority.Trim(),
+            request.Cause.Trim(),
+            savedSteps,
+            now.ToString("O")
+        );
+
+        return Results.Ok(dto);
+    }
+    catch
+    {
+        await tx.RollbackAsync();
+        throw;
+    }
+});
+
+app.MapDelete("/api/incidencias/{id}", async (string id) =>
+{
+    await using var conn = new SqlConnection(RequireConnectionString());
+    await conn.OpenAsync();
+
+    const string deleteSql = "DELETE FROM dbo.Incidencias WHERE Id = @Id;";
+    await using var cmd = new SqlCommand(deleteSql, conn);
+    cmd.Parameters.AddWithValue("@Id", id);
+
+    var affected = await cmd.ExecuteNonQueryAsync();
+    return affected == 0
+        ? Results.NotFound(new { message = $"Incidencia '{id}' not found." })
+        : Results.NoContent();
+});
+
+app.MapPost("/api/consultas", async (ConsultaRequest request) =>
+{
+    await using var conn = new SqlConnection(RequireConnectionString());
+    await conn.OpenAsync();
+
+    const string sql = """
+        INSERT INTO dbo.HistorialConsultas (IncidenciaId, TerminoBusqueda, ConsultadoEn)
+        VALUES (@IncidenciaId, @TerminoBusqueda, SYSUTCDATETIME());
+        """;
+
+    await using var cmd = new SqlCommand(sql, conn);
+    cmd.Parameters.AddWithValue("@IncidenciaId", string.IsNullOrWhiteSpace(request.IncidenciaId) ? DBNull.Value : request.IncidenciaId.Trim());
+    cmd.Parameters.AddWithValue("@TerminoBusqueda", string.IsNullOrWhiteSpace(request.TerminoBusqueda) ? DBNull.Value : request.TerminoBusqueda.Trim());
+    await cmd.ExecuteNonQueryAsync();
+
+    return Results.Accepted();
+});
+
+app.Run();
