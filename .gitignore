@@ -8,3 +8,7 @@ Thumbs.db
 *.log
 .env
 node_modules/
+# .NET backend artifacts and local secrets
+backend/bin/
+backend/obj/
+backend/appsettings.Development.json
