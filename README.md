@@ -29,7 +29,7 @@ Demo frontend: [printechfixcare.vercel.app](https://printechfixcare.vercel.app)
   - `POST /api/consultas`
 
 ### Base de datos
-- **SQL Server** (`DB_PrintechFixcare`), mantenida separada de `DB_PrintTech_MPS`.
+- **SQL Server** (`DB_PrintechFixcare`)
 - Esquema inicial en `database/schema.sql`.
 - Migración idempotente en `database/migrations/001_add_notas.sql`.
 
