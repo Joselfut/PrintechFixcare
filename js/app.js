@@ -357,6 +357,17 @@ function exportJson() {
   URL.revokeObjectURL(url);
 }
 
+function isValidIncident(item) {
+  if (!item || typeof item !== "object") return false;
+  const requiredStrings = ["id", "model", "code", "category", "priority", "cause"];
+  const hasRequiredStrings = requiredStrings.every(
+    (key) => typeof item[key] === "string" && item[key].trim().length > 0
+  );
+  const hasValidSteps =
+    Array.isArray(item.steps) && item.steps.every((s) => typeof s === "string");
+  return hasRequiredStrings && hasValidSteps;
+}
+
 function importJson(event) {
   const file = event.target.files?.[0];
   if (!file) return;
@@ -366,6 +377,9 @@ function importJson(event) {
     try {
       const parsed = JSON.parse(String(reader.result));
       if (!Array.isArray(parsed)) throw new Error("Formato inválido");
+      if (!parsed.every(isValidIncident)) {
+        throw new Error("Uno o más registros no tienen los campos requeridos.");
+      }
       incidents = parsed;
       saveIncidents();
       renderIncidents();
