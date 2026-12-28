@@ -23,6 +23,19 @@ builder.Services.AddCors(options =>
 var app = builder.Build();
 app.UseCors("LocalDev");
 
+// Global: never leak exception details to clients; log the real detail.
+app.UseExceptionHandler(errorApp =>
+{
+    errorApp.Run(async context =>
+    {
+        var feature = context.Features.Get<Microsoft.AspNetCore.Diagnostics.IExceptionHandlerPathFeature>();
+        app.Logger.LogError(feature?.Error, "Unhandled error on {Method} {Path}", context.Request.Method, context.Request.Path);
+        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        context.Response.ContentType = "application/json";
+        await context.Response.WriteAsync("""{"error":"Ha ocurrido un error interno. Inténtelo de nuevo más tarde."}""");
+    });
+});
+
 var connectionString = builder.Configuration.GetConnectionString("PrintechFixcare");
 
 string RequireConnectionString()
@@ -32,6 +45,22 @@ string RequireConnectionString()
         throw new InvalidOperationException("Missing ConnectionStrings:PrintechFixcare configuration.");
     }
     return connectionString;
+}
+
+static List<string> ValidateRequiredIncidenciaFields(IncidenciaRequest? request)
+{
+    var errors = new List<string>();
+    if (request is null)
+    {
+        errors.Add("El cuerpo de la solicitud es requerido.");
+        return errors;
+    }
+    if (string.IsNullOrWhiteSpace(request.Code)) errors.Add("CodigoError es requerido.");
+    if (string.IsNullOrWhiteSpace(request.Model)) errors.Add("Modelo es requerido.");
+    if (string.IsNullOrWhiteSpace(request.Category)) errors.Add("Categoria es requerido.");
+    if (string.IsNullOrWhiteSpace(request.Priority)) errors.Add("Prioridad es requerido.");
+    if (string.IsNullOrWhiteSpace(request.Cause)) errors.Add("Causa es requerido.");
+    return errors;
 }
 
 static async Task<List<string>> LoadStepsAsync(SqlConnection conn, SqlTransaction? tx, string incidenciaId)
@@ -104,7 +133,8 @@ app.MapGet("/api/health", async () =>
     }
     catch (Exception ex)
     {
-        return Results.Json(new { status = "unhealthy", error = ex.Message }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        app.Logger.LogError(ex, "Health check failed for {Path}", "/api/health");
+        return Results.Json(new { status = "unhealthy", error = "El servicio no está disponible en este momento." }, statusCode: StatusCodes.Status503ServiceUnavailable);
     }
 });
 
@@ -228,6 +258,12 @@ app.MapGet("/api/incidencias/{id}", async (string id) =>
 
 app.MapPost("/api/incidencias", async (IncidenciaRequest request) =>
 {
+    var validationErrors = ValidateRequiredIncidenciaFields(request);
+    if (validationErrors.Count > 0)
+    {
+        return Results.BadRequest(new { message = "Datos de incidencia inválidos.", errors = validationErrors });
+    }
+
     var id = string.IsNullOrWhiteSpace(request.Id)
         ? $"INC-{Guid.NewGuid():N}"[..16].ToUpperInvariant()
         : request.Id.Trim();
@@ -281,15 +317,27 @@ app.MapPost("/api/incidencias", async (IncidenciaRequest request) =>
 
         return Results.Created($"/api/incidencias/{id}", dto);
     }
-    catch
+    catch (Exception ex)
     {
         await tx.RollbackAsync();
-        throw;
+        if (ex is SqlException sqlEx && (sqlEx.Number == 2601 || sqlEx.Number == 2627))
+        {
+            app.Logger.LogWarning(sqlEx, "Duplicate primary key creating incidencia {Id}", id);
+            return Results.Conflict(new { message = $"Ya existe una incidencia con el Id '{id}'." });
+        }
+        app.Logger.LogError(ex, "Error creating incidencia {Id}", id);
+        return Results.Json(new { error = "No se pudo crear la incidencia. Inténtelo de nuevo más tarde." }, statusCode: StatusCodes.Status500InternalServerError);
     }
 });
 
 app.MapPut("/api/incidencias/{id}", async (string id, IncidenciaRequest request) =>
 {
+    var validationErrors = ValidateRequiredIncidenciaFields(request);
+    if (validationErrors.Count > 0)
+    {
+        return Results.BadRequest(new { message = "Datos de incidencia inválidos.", errors = validationErrors });
+    }
+
     var now = DateTime.UtcNow;
 
     await using var conn = new SqlConnection(RequireConnectionString());
@@ -353,10 +401,11 @@ app.MapPut("/api/incidencias/{id}", async (string id, IncidenciaRequest request)
 
         return Results.Ok(dto);
     }
-    catch
+    catch (Exception ex)
     {
         await tx.RollbackAsync();
-        throw;
+        app.Logger.LogError(ex, "Error updating incidencia {Id}", id);
+        return Results.Json(new { error = "No se pudo actualizar la incidencia. Inténtelo de nuevo más tarde." }, statusCode: StatusCodes.Status500InternalServerError);
     }
 });
 
